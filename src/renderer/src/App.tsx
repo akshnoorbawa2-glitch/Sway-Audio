@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { SwaySettings, SessionData } from '../../preload/index.d'
+import { SwaySettings, PlaybackMode } from '../../preload/index.d'
 
 // Clean native Windows 11 style SVG icons (No emojis)
 const Icons = {
@@ -97,10 +97,8 @@ interface CommandItem {
 
 function App(): React.JSX.Element {
   const [windowType, setWindowType] = useState<'settings' | 'launcher'>('settings')
-  const [activeTab, setActiveTab] = useState<string>('general')
+  const [activeTab, setActiveTab] = useState<'general' | 'ducking' | 'advanced'>('general')
   const [settings, setSettings] = useState<SwaySettings | null>(null)
-  const [sessions, setSessions] = useState<SessionData[]>([])
-  const [duckingActive, setDuckingActive] = useState<boolean>(false)
   const wasDuckingRef = useRef<boolean>(false)
 
   const [showResetDialog, setShowResetDialog] = useState<boolean>(false)
@@ -139,9 +137,6 @@ function App(): React.JSX.Element {
 
   useEffect(() => {
     const unsubscribeSessions = window.api.onSessions((event) => {
-      setSessions(event.data)
-      setDuckingActive(event.duckingActive)
-
       if (event.duckingActive !== wasDuckingRef.current) {
         const time = new Date().toLocaleTimeString()
         if (event.duckingActive) {
@@ -154,6 +149,16 @@ function App(): React.JSX.Element {
     })
     return unsubscribeSessions
   }, [settings])
+
+  useEffect(() => {
+    const unsubscribePlayback = window.api.onPlaybackControl((evt) => {
+      const time = new Date().toLocaleTimeString()
+      const appList = evt.apps && evt.apps.length > 0 ? evt.apps.join(', ') : 'background apps'
+      const verb = evt.action === 'paused' ? 'Paused' : 'Resumed'
+      addLog(time, evt.action === 'paused' ? 'duck' : 'restore', `${verb} ${appList} (${evt.reason.replace(/_/g, ' ')}).`)
+    })
+    return unsubscribePlayback
+  }, [])
 
   useEffect(() => {
     const unsubscribeError = window.api.onError((err) => {
@@ -222,14 +227,11 @@ function App(): React.JSX.Element {
     }
   }
 
-  const handleTestDucking = () => {
-    window.api.testDucking()
-    addLog(new Date().toLocaleTimeString(), 'info', 'Simulating ducking audio state transition.')
-  }
-
   const handleResetSettings = () => {
     const defaultSettings: SwaySettings = {
       enabled: true,
+      playbackMode: 'duck',
+      duckWhileSynced: true,
       duckFactor: 0.25,
       restoreDelayMs: 1500,
       fadeDownMs: 1000,
@@ -292,7 +294,7 @@ function App(): React.JSX.Element {
       icon: <Icons.Detection size={15} />,
       action: () => {
         window.api.openSettings()
-        setTimeout(() => setActiveTab('playback'), 150)
+        setTimeout(() => setActiveTab('advanced'), 150)
       }
     },
     {
@@ -303,7 +305,7 @@ function App(): React.JSX.Element {
       icon: <Icons.Applications size={15} />,
       action: () => {
         window.api.openSettings()
-        setTimeout(() => setActiveTab('applications'), 150)
+        setTimeout(() => setActiveTab('advanced'), 150)
       }
     },
     {
@@ -457,21 +459,6 @@ function App(): React.JSX.Element {
             <div className={`nav-item ${activeTab === 'ducking' ? 'active' : ''}`} onClick={() => setActiveTab('ducking')}>
               <Icons.Ducking size={15} /> Ducking
             </div>
-            <div className={`nav-item ${activeTab === 'playback' ? 'active' : ''}`} onClick={() => setActiveTab('playback')}>
-              <Icons.Detection size={15} /> Playback Detection
-            </div>
-            <div className={`nav-item ${activeTab === 'applications' ? 'active' : ''}`} onClick={() => setActiveTab('applications')}>
-              <Icons.Applications size={15} /> Applications
-            </div>
-            <div className={`nav-item ${activeTab === 'notifications' ? 'active' : ''}`} onClick={() => setActiveTab('notifications')}>
-              <Icons.Notifications size={15} /> Notifications
-            </div>
-            <div className={`nav-item ${activeTab === 'startup' ? 'active' : ''}`} onClick={() => setActiveTab('startup')}>
-              <Icons.Startup size={15} /> Startup & Logging
-            </div>
-            <div className={`nav-item ${activeTab === 'browser' ? 'active' : ''}`} onClick={() => setActiveTab('browser')}>
-              <Icons.Browser size={15} /> Browser Integration
-            </div>
             <div className={`nav-item ${activeTab === 'advanced' ? 'active' : ''}`} onClick={() => setActiveTab('advanced')}>
               <Icons.Advanced size={15} /> Advanced
             </div>
@@ -567,16 +554,16 @@ function App(): React.JSX.Element {
         {activeTab === 'ducking' && (
           <>
             <div className="page-header">
-              <h1>Ducking</h1>
-              <p>Configure volume lowering parameters and transition durations.</p>
+              <h1>Ducking & Playback</h1>
+              <p>Choose whether SWAY lowers volume or syncs play/pause with background apps.</p>
             </div>
 
             <div className="card-section">
               <div className="settings-card">
-                <div className="settings-row" style={{ borderBottom: '1px solid var(--border-glass)', paddingBottom: '16px' }}>
+                <div className="settings-row">
                   <div className="settings-row-info">
-                    <span className="settings-row-label" style={{ fontSize: '15px' }}>Enable audio ducking</span>
-                    <span className="settings-row-desc">Master switch to activate or pause audio management.</span>
+                    <span className="settings-row-label" style={{ fontSize: '15px' }}>Enable SWAY audio control</span>
+                    <span className="settings-row-desc">Master switch to activate or pause ducking and playback control.</span>
                   </div>
                   <label className="switch">
                     <input
@@ -587,8 +574,53 @@ function App(): React.JSX.Element {
                     <span className="slider-toggle"></span>
                   </label>
                 </div>
+              </div>
 
-                <div className="settings-row">
+              <div className="card-title-sub">Behavior Mode</div>
+              <div className="settings-card">
+                <div className="mode-options">
+                  {(
+                    [
+                      {
+                        id: 'duck' as PlaybackMode,
+                        title: 'Volume Ducking (Default)',
+                        desc: 'Lower background music volume while main audio plays, then fade it back up when done.'
+                      },
+                      {
+                        id: 'sync_playback' as PlaybackMode,
+                        title: 'Sync Play / Pause',
+                        desc: 'Pause background music (e.g. Spotify) when main audio (e.g. YouTube) pauses, and resume it when main audio starts again without ducking volume.'
+                      }
+                    ] as const
+                  ).map((mode) => {
+                    const selected = (settings.playbackMode || 'duck') === mode.id
+                    return (
+                      <div
+                        key={mode.id}
+                        className={`mode-option ${selected ? 'selected' : ''}`}
+                        onClick={() => updateSetting('playbackMode', mode.id)}
+                      >
+                        <div className="mode-radio">
+                          {selected && <div className="mode-radio-dot" />}
+                        </div>
+                        <div className="mode-option-body">
+                          <span className="mode-option-title">{mode.title}</span>
+                          <span className="mode-option-desc">{mode.desc}</span>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="card-title-sub">Volume & Timing</div>
+              <div className="settings-card">
+                <div
+                  className="settings-row"
+                  style={{
+                    opacity: settings.playbackMode === 'sync_playback' ? 0.45 : 1
+                  }}
+                >
                   <div className="settings-row-info">
                     <span className="settings-row-label">Ducked volume target</span>
                     <span className="settings-row-desc">Target volume for background music when media is active.</span>
@@ -606,7 +638,12 @@ function App(): React.JSX.Element {
                   </div>
                 </div>
 
-                <div className="settings-row">
+                <div
+                  className="settings-row"
+                  style={{
+                    opacity: settings.playbackMode === 'sync_playback' ? 0.45 : 1
+                  }}
+                >
                   <div className="settings-row-info">
                     <span className="settings-row-label">Fade down time</span>
                     <span className="settings-row-desc">Duration to transition volume down.</span>
@@ -622,7 +659,12 @@ function App(): React.JSX.Element {
                   </div>
                 </div>
 
-                <div className="settings-row">
+                <div
+                  className="settings-row"
+                  style={{
+                    opacity: settings.playbackMode === 'sync_playback' ? 0.45 : 1
+                  }}
+                >
                   <div className="settings-row-info">
                     <span className="settings-row-label">Fade up time</span>
                     <span className="settings-row-desc">Duration to restore volume back to normal.</span>
@@ -640,8 +682,8 @@ function App(): React.JSX.Element {
 
                 <div className="settings-row">
                   <div className="settings-row-info">
-                    <span className="settings-row-label">Restore delay</span>
-                    <span className="settings-row-desc">Delay after browser audio stops before restoring volume.</span>
+                    <span className="settings-row-label">Restore / pause delay</span>
+                    <span className="settings-row-desc">Delay after trigger audio stops before restoring volume or resuming playback.</span>
                   </div>
                   <div className="number-input-container">
                     <input
@@ -654,26 +696,19 @@ function App(): React.JSX.Element {
                   </div>
                 </div>
               </div>
-
-              <div className="card-title-sub">Actions</div>
-              <div className="settings-card" style={{ background: 'transparent', padding: 0, border: 'none' }}>
-                <button className="btn btn-primary" onClick={handleTestDucking}>
-                  Test ducking transition
-                </button>
-              </div>
             </div>
           </>
         )}
 
-        {activeTab === 'playback' && (
+        {activeTab === 'advanced' && (
           <>
             <div className="page-header">
-              <h1>Playback Detection</h1>
-              <p>Configure which browsers trigger background audio ducking.</p>
+              <h1>Advanced</h1>
+              <p>Playback detection, applications, notifications, startup logs, and engine maintenance.</p>
             </div>
 
             <div className="card-section">
-              <div className="card-title-sub">Web Browsers</div>
+              <div className="card-title-sub">Playback Detection — Web Browsers</div>
               <div className="settings-card">
                 <div className="settings-row">
                   <div className="settings-row-info">
@@ -768,18 +803,8 @@ function App(): React.JSX.Element {
                   </span>
                 </div>
               </div>
-            </div>
-          </>
-        )}
 
-        {activeTab === 'applications' && (
-          <>
-            <div className="page-header">
-              <h1>Applications</h1>
-              <p>Configure which applications have their volume reduced.</p>
-            </div>
-
-            <div className="card-section">
+              <div className="card-title-sub">Applications</div>
               <div className="settings-card" style={{ padding: '8px' }}>
                 <table className="app-table">
                   <thead>
@@ -913,18 +938,8 @@ function App(): React.JSX.Element {
                   </>
                 )}
               </div>
-            </div>
-          </>
-        )}
 
-        {activeTab === 'notifications' && (
-          <>
-            <div className="page-header">
-              <h1>Notifications</h1>
-              <p>Configure toast notification preferences.</p>
-            </div>
-
-            <div className="card-section">
+              <div className="card-title-sub">Notifications</div>
               <div className="settings-card">
                 <div className="settings-row">
                   <div className="settings-row-info">
@@ -958,6 +973,21 @@ function App(): React.JSX.Element {
 
                 <div className="settings-row">
                   <div className="settings-row-info">
+                    <span className="settings-row-label">Show playback pause/resume notification</span>
+                    <span className="settings-row-desc">Toast alert when background apps are paused or resumed.</span>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings.showPlaybackNotification}
+                      onChange={(e) => updateSetting('showPlaybackNotification', e.target.checked)}
+                    />
+                    <span className="slider-toggle"></span>
+                  </label>
+                </div>
+
+                <div className="settings-row">
+                  <div className="settings-row-info">
                     <span className="settings-row-label">Play notification sound</span>
                     <span className="settings-row-desc">Play standard Windows chime on alerts.</span>
                   </div>
@@ -971,18 +1001,8 @@ function App(): React.JSX.Element {
                   </label>
                 </div>
               </div>
-            </div>
-          </>
-        )}
 
-        {activeTab === 'startup' && (
-          <>
-            <div className="page-header">
-              <h1>Startup & Logging</h1>
-              <p>Diagnostics, directories, and background history.</p>
-            </div>
-
-            <div className="card-section">
+              <div className="card-title-sub">Startup & Logging</div>
               <div className="settings-card">
                 <div className="settings-row">
                   <div className="settings-row-info">
@@ -1027,18 +1047,8 @@ function App(): React.JSX.Element {
                   </div>
                 )}
               </div>
-            </div>
-          </>
-        )}
 
-        {activeTab === 'browser' && (
-          <>
-            <div className="page-header">
-              <h1>Browser Integration</h1>
-              <p>Optional extension integration settings.</p>
-            </div>
-
-            <div className="card-section">
+              <div className="card-title-sub">Browser Integration</div>
               <div className="settings-card">
                 <div className="settings-row-info">
                   <span className="settings-row-label" style={{ fontSize: '15px' }}>Native CoreAudio Detection</span>
@@ -1047,18 +1057,7 @@ function App(): React.JSX.Element {
                   </span>
                 </div>
               </div>
-            </div>
-          </>
-        )}
 
-        {activeTab === 'advanced' && (
-          <>
-            <div className="page-header">
-              <h1>Advanced</h1>
-              <p>Hardware scan rates and configuration maintenance.</p>
-            </div>
-
-            <div className="card-section">
               <div className="card-title-sub">Engine Parameters</div>
               <div className="settings-card">
                 <div className="settings-row">
@@ -1093,31 +1092,6 @@ function App(): React.JSX.Element {
             </div>
           </>
         )}
-
-        {/* Global Live Audio Status Footer */}
-        <div className="glass-card" style={{ marginTop: 'auto', padding: '14px 20px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 500, color: '#ffffff' }}>
-                <span className="status-dot" style={{ background: duckingActive ? '#ffffff' : '#52525b' }}></span>
-                <span>{duckingActive ? 'Ducking Active' : 'Idle'}</span>
-              </div>
-              <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                Active Streams: {sessions.length}
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              {sessions.slice(0, 3).map((s) => (
-                <div key={s.pid} className="live-session-mini">
-                  <div className="live-session-mini-bar-track">
-                    <div className="live-session-mini-bar-fill" style={{ width: `${s.peak}%` }}></div>
-                  </div>
-                  <span className="live-session-mini-name" style={{ fontFamily: 'var(--font-mono)' }}>{s.name}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
       </div>
 
       {/* Confirmation Dialog */}

@@ -76,6 +76,14 @@ function startAudioManager(): void {
             triggerDuckingNotification(currentDucking)
             wasDucking = currentDucking
           }
+        } else if (parsed.event === 'playback_control') {
+          if (settingsWindow && !settingsWindow.isDestroyed()) {
+            settingsWindow.webContents.send('audio:playback-control', parsed)
+          }
+          if (launcherWindow && !launcherWindow.isDestroyed()) {
+            launcherWindow.webContents.send('audio:playback-control', parsed)
+          }
+          triggerPlaybackNotification(parsed)
         } else if (parsed.event === 'ack') {
           if (settingsWindow && !settingsWindow.isDestroyed()) {
             settingsWindow.webContents.send('audio:ack', parsed)
@@ -119,6 +127,8 @@ function syncConfigToEngine(): void {
     audioProcess.stdin.write(JSON.stringify({
       command: 'set_settings',
       enabled: currentSettings.enabled,
+      playbackMode: currentSettings.playbackMode,
+      duckWhileSynced: currentSettings.duckWhileSynced,
       duckFactor: currentSettings.duckFactor,
       restoreDelayMs: currentSettings.restoreDelayMs,
       fadeDownMs: currentSettings.fadeDownMs,
@@ -158,6 +168,18 @@ function triggerDuckingNotification(isDucked: boolean): void {
       icon: icon
     }).show()
   }
+}
+
+function triggerPlaybackNotification(parsed: { action: string; apps?: string[] }): void {
+  if (isQuitting || !currentSettings.showPlaybackNotification) return
+  const appList = parsed.apps && parsed.apps.length > 0 ? parsed.apps.join(', ') : 'background audio'
+  const verb = parsed.action === 'paused' ? 'Paused' : 'Resumed'
+  new Notification({
+    title: 'SWAY',
+    body: `${verb} ${appList}.`,
+    silent: !currentSettings.playNotificationSound,
+    icon: icon
+  }).show()
 }
 
 function sendErrorToUI(msg: string): void {

@@ -1,7 +1,11 @@
 import { ElectronAPI } from '@electron-toolkit/preload'
 
+export type PlaybackMode = 'duck' | 'sync_playback'
+
 export interface SwaySettings {
   enabled: boolean
+  playbackMode: PlaybackMode
+  duckWhileSynced: boolean
   duckFactor: number
   restoreDelayMs: number
   fadeDownMs: number
@@ -41,7 +45,17 @@ export interface SessionData {
 
 export interface SessionsEvent {
   duckingActive: boolean
+  playbackMode?: PlaybackMode
+  pausedTargetsCount?: number
+  triggerActive?: boolean
   data: SessionData[]
+}
+
+export interface PlaybackControlEvent {
+  event: 'playback_control'
+  action: 'paused' | 'resumed'
+  reason: string
+  apps: string[]
 }
 
 export interface AudioApi {
@@ -59,6 +73,7 @@ export interface AudioApi {
   exitApp: () => void
 
   onSessions: (callback: (data: SessionsEvent) => void) => () => void
+  onPlaybackControl: (callback: (data: PlaybackControlEvent) => void) => () => void
   onConfigUpdated: (callback: (data: SwaySettings) => void) => () => void
   onAck: (callback: (data: { command: string }) => void) => () => void
   onError: (callback: (data: { message: string }) => void) => () => void

@@ -5,6 +5,8 @@ using System.Threading;
 using System.Collections.Generic;
 using System.Text;
 using System.Text.RegularExpressions;
+using Windows.Foundation;
+using Windows.Media.Control;
 
 namespace SwayEngine
 {
@@ -15,7 +17,10 @@ namespace SwayEngine
         private static int restoreDelayMs = 1500; // Delay before restoring volume after audio stops
         private static int fadeDownMs = 1000; // Time in ms to fade volume down
         private static int fadeUpMs = 1000; // Time in ms to fade volume back up
-        private static bool isEnabled = true;
+        private static volatile bool isEnabled = true;
+        private static volatile string playbackMode = "duck"; // "duck" or "sync_playback"
+        private static volatile bool duckWhileSynced = true;
+        private static volatile bool resetPlaybackStateRequested = false;
 
         // Duck All Other settings
         private static bool duckAllOther = false;
@@ -43,6 +48,24 @@ namespace SwayEngine
         private static Dictionary<int, float> originalVolumes = new Dictionary<int, float>();
         private static DateTime lastTriggerAudioTime = DateTime.MinValue;
         private static bool isCurrentlyDucked = false;
+
+        // Windows Media Transport (SMTC) state for pause/resume control
+        private static GlobalSystemMediaTransportControlsSessionManager smtcManager = null;
+        private static DateTime lastSmtcInitAttempt = DateTime.MinValue;
+        private static HashSet<string> pausedBySwayIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static Dictionary<string, DateTime> lastSmtcActionTime = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static Dictionary<string, DateTime> lastSmtcPauseSentTime = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static Dictionary<string, DateTime> lastResumeAttemptTime = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static Dictionary<string, int> resumeAttemptCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private static HashSet<string> resumeEmittedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static bool hasTriggerEverPlayed = false;
+        private static bool prevShouldPauseTargets = false;
+        private static bool wasTriggerSmtcPlaying = false;
+        private static bool prevAnyTriggerSmtcPlaying = false;
+        private static DateTime lastTriggerSmtcPlayingTime = DateTime.MinValue;
+        private static DateTime lastTriggerSmtcTransitionToPlayingTime = DateTime.MinValue;
+        private static DateTime lastTriggerSmtcPausedTime = DateTime.MinValue;
+        private static DateTime triggerAudioContinuousStart = DateTime.MinValue;
 
         [STAThread]
         static void Main(string[] args)
@@ -172,7 +195,7 @@ namespace SwayEngine
                         });
 
                         // Check if active playback trigger is detected
-                        if (triggerProcesses.Contains(processName) && peakLevel > 0.002f && !isMuted)
+                        if (triggerProcesses.Contains(processName) && peakLevel > 0.001f && !isMuted)
                         {
                             triggerActive = true;
                         }
@@ -183,14 +206,158 @@ namespace SwayEngine
                     }
                 }
 
-                // Update trigger timing
-                if (triggerActive)
+                // Reset playback tracking if mode changed or engine disabled
+                string currentMode = playbackMode;
+                if (resetPlaybackStateRequested || !isEnabled)
                 {
-                    lastTriggerAudioTime = DateTime.UtcNow;
+                    resetPlaybackStateRequested = false;
+                    hasTriggerEverPlayed = false;
+                    prevShouldPauseTargets = false;
+                    wasTriggerSmtcPlaying = false;
+                    prevAnyTriggerSmtcPlaying = false;
+                    lastTriggerSmtcTransitionToPlayingTime = DateTime.MinValue;
+                    lastTriggerSmtcPausedTime = DateTime.MinValue;
+                    triggerAudioContinuousStart = DateTime.MinValue;
+                    pausedBySwayIds.Clear();
+                    lastSmtcActionTime.Clear();
+                    lastSmtcPauseSentTime.Clear();
+                    lastResumeAttemptTime.Clear();
+                    resumeAttemptCounts.Clear();
+                    resumeEmittedIds.Clear();
                 }
 
-                // Determine if we should be ducking
-                bool shouldDuck = isEnabled && (DateTime.UtcNow - lastTriggerAudioTime).TotalMilliseconds < restoreDelayMs;
+                if (triggerActive)
+                {
+                    if (triggerAudioContinuousStart == DateTime.MinValue)
+                    {
+                        triggerAudioContinuousStart = DateTime.UtcNow;
+                    }
+                }
+                else
+                {
+                    triggerAudioContinuousStart = DateTime.MinValue;
+                }
+
+                // Query SMTC media sessions only when playback control mode needs them
+                IReadOnlyList<GlobalSystemMediaTransportControlsSession> smtcSessions = null;
+                bool anyTriggerSmtcPlaying = false;
+                bool anyTriggerSmtcExists = false;
+                if (isEnabled && currentMode != "duck")
+                {
+                    smtcSessions = GetSmtcSessionsSafe();
+                    if (smtcSessions != null)
+                    {
+                        foreach (var smtc in smtcSessions)
+                        {
+                            try
+                            {
+                                if (MatchesProcessSet(smtc.SourceAppUserModelId, triggerProcesses))
+                                {
+                                    anyTriggerSmtcExists = true;
+                                    var info = smtc.GetPlaybackInfo();
+                                    if (info != null && info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                                    {
+                                        anyTriggerSmtcPlaying = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (anyTriggerSmtcPlaying)
+                    {
+                        if (!prevAnyTriggerSmtcPlaying)
+                        {
+                            lastTriggerSmtcTransitionToPlayingTime = DateTime.UtcNow;
+                            hasTriggerEverPlayed = true;
+                        }
+                        wasTriggerSmtcPlaying = true;
+                        lastTriggerSmtcPlayingTime = DateTime.UtcNow;
+                    }
+                    else if (prevAnyTriggerSmtcPlaying)
+                    {
+                        // Video/media explicitly transitioned Playing -> Paused
+                        lastTriggerSmtcPausedTime = DateTime.UtcNow;
+                    }
+                    prevAnyTriggerSmtcPlaying = anyTriggerSmtcPlaying;
+                }
+
+                double msSinceSmtcPaused = (DateTime.UtcNow - lastTriggerSmtcPausedTime).TotalMilliseconds;
+                double continuousAudioMs = triggerAudioContinuousStart != DateTime.MinValue
+                    ? (DateTime.UtcNow - triggerAudioContinuousStart).TotalMilliseconds
+                    : 0;
+
+                // Filter out browser pause-tail audio blips while SMTC is explicitly Paused
+                bool validTriggerAudio = triggerActive;
+                if (currentMode != "duck" && !anyTriggerSmtcPlaying)
+                {
+                    if (lastTriggerSmtcPausedTime != DateTime.MinValue && msSinceSmtcPaused < 1500)
+                    {
+                        validTriggerAudio = false;
+                    }
+                    else if (anyTriggerSmtcExists && continuousAudioMs < 350)
+                    {
+                        validTriggerAudio = false;
+                    }
+                }
+
+                // Update trigger timing
+                if (validTriggerAudio)
+                {
+                    lastTriggerAudioTime = DateTime.UtcNow;
+                    hasTriggerEverPlayed = true;
+                }
+
+                // Determine effective trigger active state
+                double msSinceTriggerAudio = (DateTime.UtcNow - lastTriggerAudioTime).TotalMilliseconds;
+                bool triggerEffectiveActive;
+                if (!isEnabled)
+                {
+                    triggerEffectiveActive = false;
+                }
+                else if (currentMode != "duck" && anyTriggerSmtcPlaying)
+                {
+                    // Activate immediately on SMTC Paused->Playing transitions and survive brief silent scenes
+                    double msSinceSmtcStart = (DateTime.UtcNow - lastTriggerSmtcTransitionToPlayingTime).TotalMilliseconds;
+                    double msSinceActiveSignal = Math.Min(msSinceTriggerAudio, msSinceSmtcStart);
+                    int silentSceneGraceMs = Math.Max(restoreDelayMs, 3000);
+                    triggerEffectiveActive = validTriggerAudio || msSinceActiveSignal < silentSceneGraceMs;
+                }
+                else if (currentMode != "duck" && lastTriggerSmtcPausedTime != DateTime.MinValue && msSinceSmtcPaused < 1500)
+                {
+                    // SMTC explicitly paused: wait briefly for audio tail to stop, then stay paused cleanly without bouncing
+                    int quickPauseDelayMs = Math.Min(restoreDelayMs, 250);
+                    triggerEffectiveActive = msSinceSmtcPaused < quickPauseDelayMs;
+                }
+                else if (validTriggerAudio)
+                {
+                    triggerEffectiveActive = true;
+                }
+                else if (currentMode != "duck" && wasTriggerSmtcPlaying)
+                {
+                    int quickPauseDelayMs = Math.Min(restoreDelayMs, 250);
+                    triggerEffectiveActive = msSinceTriggerAudio < quickPauseDelayMs;
+                }
+                else
+                {
+                    triggerEffectiveActive = msSinceTriggerAudio < restoreDelayMs;
+                }
+
+                if (!triggerEffectiveActive)
+                {
+                    wasTriggerSmtcPlaying = false;
+                }
+
+                // Execute playback control transitions for sync_playback mode
+                if (isEnabled && currentMode == "sync_playback" && smtcSessions != null)
+                {
+                    UpdatePlaybackControl(currentMode, triggerEffectiveActive, smtcSessions);
+                }
+
+                // Only duck volume in "duck" mode; sync_playback purely pauses and resumes without ducking
+                bool shouldDuck = isEnabled && triggerEffectiveActive && currentMode == "duck";
 
                 // Calculate steps based on fade times (in milliseconds)
                 float downStep = fadeDownMs > 0 ? (1.0f - duckFactor) / (fadeDownMs / (float)loopIntervalMs) : 1.0f;
@@ -199,37 +366,7 @@ namespace SwayEngine
                 // Second pass: adjust volumes based on ducking state and exclusion rules
                 foreach (var session in activeSessions)
                 {
-                    bool isTarget = false;
-
-                    if (duckAllOther)
-                    {
-                        // Duck everything EXCEPT triggers, system sounds, communication apps, or media players (based on settings)
-                        bool isExcluded = false;
-
-                        if (triggerProcesses.Contains(session.Name))
-                        {
-                            isExcluded = true;
-                        }
-                        else if (session.IsSystemSounds && excludeSystemSounds)
-                        {
-                            isExcluded = true;
-                        }
-                        else if (communicationProcesses.Contains(session.Name) && excludeCommunicationApps)
-                        {
-                            isExcluded = true;
-                        }
-                        else if (targetProcesses.Contains(session.Name) && excludeMediaPlayers)
-                        {
-                            isExcluded = true;
-                        }
-
-                        isTarget = !isExcluded;
-                    }
-                    else
-                    {
-                        // Only duck explicit targets
-                        isTarget = targetProcesses.Contains(session.Name);
-                    }
+                    bool isTarget = IsTargetProcess(session.Name, session.IsSystemSounds);
 
                     if (isTarget)
                     {
@@ -296,6 +433,9 @@ namespace SwayEngine
                     StringBuilder sb = new StringBuilder();
                     sb.Append("{\"event\":\"sessions\",\"duckingActive\":");
                     sb.Append(isCurrentlyDucked ? "true" : "false");
+                    sb.Append(",\"playbackMode\":").Append(EscapeJsonString(currentMode));
+                    sb.Append(",\"pausedTargetsCount\":").Append(pausedBySwayIds.Count);
+                    sb.Append(",\"triggerActive\":").Append(triggerEffectiveActive ? "true" : "false");
                     sb.Append(",\"data\":[");
 
                     for (int i = 0; i < activeSessions.Count; i++)
@@ -378,6 +518,21 @@ namespace SwayEngine
 
                         Match matchExcludeMedia = Regex.Match(line, "\"excludeMediaPlayers\"\\s*:\\s*(true|false)");
                         if (matchExcludeMedia.Success) excludeMediaPlayers = bool.Parse(matchExcludeMedia.Groups[1].Value);
+
+                        Match matchPlaybackMode = Regex.Match(line, "\"playbackMode\"\\s*:\\s*\"([^\"]+)\"");
+                        if (matchPlaybackMode.Success)
+                        {
+                            string rawMode = matchPlaybackMode.Groups[1].Value;
+                            string nextMode = rawMode == "sync_playback" ? "sync_playback" : "duck";
+                            if (nextMode != playbackMode)
+                            {
+                                playbackMode = nextMode;
+                                resetPlaybackStateRequested = true;
+                            }
+                        }
+
+                        Match matchDuckWhileSynced = Regex.Match(line, "\"duckWhileSynced\"\\s*:\\s*(true|false)");
+                        if (matchDuckWhileSynced.Success) duckWhileSynced = bool.Parse(matchDuckWhileSynced.Groups[1].Value);
                     }
                     else if (command == "set_processes")
                     {
@@ -447,6 +602,302 @@ namespace SwayEngine
                     Console.WriteLine("{\"event\":\"error\",\"message\":\"Command execution failed: " + EscapeJsonString(ex.Message) + "\"}");
                 }
             }
+        }
+
+        private static bool IsTargetProcess(string processName, bool isSystemSounds)
+        {
+            if (duckAllOther)
+            {
+                if (MatchesProcessSet(processName, triggerProcesses)) return false;
+                if (isSystemSounds && excludeSystemSounds) return false;
+                if (excludeCommunicationApps && MatchesProcessSet(processName, communicationProcesses)) return false;
+                if (excludeMediaPlayers && MatchesProcessSet(processName, targetProcesses)) return false;
+                return true;
+            }
+            return MatchesProcessSet(processName, targetProcesses);
+        }
+
+        private static bool MatchesProcessSet(string appIdOrName, HashSet<string> processSet)
+        {
+            if (string.IsNullOrEmpty(appIdOrName)) return false;
+            if (processSet.Contains(appIdOrName)) return true;
+
+            string stripped = appIdOrName;
+            if (stripped.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                stripped = stripped.Substring(0, stripped.Length - 4);
+            }
+            if (processSet.Contains(stripped)) return true;
+
+            // Handle UWP AUMIDs and paths (e.g. SpotifyAB.SpotifyMusic_...!Spotify or com.squirrel.Spotify.Spotify)
+            string[] tokens = stripped.Split(new char[] { '\\', '/', '!', '.', '_', '-' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (var token in tokens)
+            {
+                if (processSet.Contains(token)) return true;
+                foreach (var item in processSet)
+                {
+                    if (item.Length >= 5 && token.StartsWith(item, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static T WaitWinRT<T>(IAsyncOperation<T> op, int timeoutMs = 1000)
+        {
+            using (ManualResetEventSlim mre = new ManualResetEventSlim(false))
+            {
+                T result = default(T);
+                Exception err = null;
+                op.Completed = (asyncInfo, status) =>
+                {
+                    try
+                    {
+                        if (status == AsyncStatus.Completed) result = asyncInfo.GetResults();
+                        else if (status == AsyncStatus.Error) err = asyncInfo.ErrorCode;
+                    }
+                    catch (Exception ex)
+                    {
+                        err = ex;
+                    }
+                    finally
+                    {
+                        mre.Set();
+                    }
+                };
+                if (!mre.Wait(timeoutMs)) return default(T);
+                if (err != null) throw err;
+                return result;
+            }
+        }
+
+        private static IReadOnlyList<GlobalSystemMediaTransportControlsSession> GetSmtcSessionsSafe()
+        {
+            try
+            {
+                if (smtcManager == null)
+                {
+                    if ((DateTime.UtcNow - lastSmtcInitAttempt).TotalMilliseconds < 3000) return null;
+                    lastSmtcInitAttempt = DateTime.UtcNow;
+                    smtcManager = WaitWinRT(GlobalSystemMediaTransportControlsSessionManager.RequestAsync(), 1500);
+                }
+                if (smtcManager == null) return null;
+                return smtcManager.GetSessions();
+            }
+            catch
+            {
+                // Re-acquire manager on next cooldown if WinRT broker restarted or invalidated
+                smtcManager = null;
+                return null;
+            }
+        }
+
+        private static void UpdatePlaybackControl(
+            string mode,
+            bool triggerEffectiveActive,
+            IReadOnlyList<GlobalSystemMediaTransportControlsSession> smtcSessions)
+        {
+            if (mode == "sync_playback" && !hasTriggerEverPlayed)
+            {
+                return;
+            }
+
+            bool shouldPauseTargets = mode == "sync_playback"
+                ? !triggerEffectiveActive
+                : triggerEffectiveActive;
+
+            string pauseReason = mode == "sync_playback" ? "main_paused" : "trigger_active";
+            string resumeReason = mode == "sync_playback" ? "main_resumed" : "trigger_stopped";
+
+            if (shouldPauseTargets)
+            {
+                // Entering paused-targets state: pause currently playing targets
+                if (!prevShouldPauseTargets)
+                {
+                    lastResumeAttemptTime.Clear();
+                    resumeAttemptCounts.Clear();
+                    resumeEmittedIds.Clear();
+                    PauseMatchingSessions(smtcSessions, pauseReason);
+                }
+                else if (pausedBySwayIds.Count > 0)
+                {
+                    // Clear ownership only if target stays Playing well after TryPauseAsync settled (manual user resume)
+                    foreach (var session in smtcSessions)
+                    {
+                        try
+                        {
+                            string id = session.SourceAppUserModelId;
+                            if (string.IsNullOrEmpty(id) || !pausedBySwayIds.Contains(id)) continue;
+
+                            var info = session.GetPlaybackInfo();
+                            if (info != null && info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                            {
+                                DateTime lastSent;
+                                if (lastSmtcPauseSentTime.TryGetValue(id, out lastSent) && (DateTime.UtcNow - lastSent).TotalMilliseconds > 2500)
+                                {
+                                    pausedBySwayIds.Remove(id);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            else
+            {
+                // Targets should be playing: resume anything paused by SWAY (retrying if still mid-transition or rejected)
+                if (pausedBySwayIds.Count > 0)
+                {
+                    ResumeSwayPausedSessions(smtcSessions, resumeReason, !prevShouldPauseTargets);
+                }
+            }
+
+            prevShouldPauseTargets = shouldPauseTargets;
+        }
+
+        private static void PauseMatchingSessions(IReadOnlyList<GlobalSystemMediaTransportControlsSession> smtcSessions, string reason)
+        {
+            List<string> affected = new List<string>();
+            foreach (var session in smtcSessions)
+            {
+                try
+                {
+                    string id = session.SourceAppUserModelId;
+                    if (string.IsNullOrEmpty(id)) continue;
+                    if (MatchesProcessSet(id, triggerProcesses)) continue;
+                    if (!IsTargetProcess(id, false)) continue;
+
+                    var info = session.GetPlaybackInfo();
+                    if (info == null || info.PlaybackStatus != GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing) continue;
+
+                    bool ok = WaitWinRT(session.TryPauseAsync(), 1000);
+                    if (ok)
+                    {
+                        pausedBySwayIds.Add(id);
+                        lastSmtcActionTime[id] = DateTime.UtcNow;
+                        lastSmtcPauseSentTime[id] = DateTime.UtcNow;
+                        affected.Add(FormatAppLabel(id));
+                    }
+                }
+                catch { }
+            }
+
+            if (affected.Count > 0)
+            {
+                EmitPlaybackControlEvent("paused", reason, affected);
+            }
+        }
+
+        private static void ResumeSwayPausedSessions(
+            IReadOnlyList<GlobalSystemMediaTransportControlsSession> smtcSessions,
+            string reason,
+            bool isTransitionEdge)
+        {
+            if (pausedBySwayIds.Count == 0) return;
+
+            DateTime now = DateTime.UtcNow;
+            List<string> affected = new List<string>();
+            foreach (var session in smtcSessions)
+            {
+                try
+                {
+                    string id = session.SourceAppUserModelId;
+                    if (string.IsNullOrEmpty(id) || !pausedBySwayIds.Contains(id)) continue;
+
+                    var info = session.GetPlaybackInfo();
+                    if (info == null) continue;
+
+                    if (info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                    {
+                        DateTime pauseSent;
+                        bool pauseMightStillBeInFlight = lastSmtcPauseSentTime.TryGetValue(id, out pauseSent) &&
+                            (now - pauseSent).TotalMilliseconds < 1500 &&
+                            !lastResumeAttemptTime.ContainsKey(id);
+
+                        if (!pauseMightStillBeInFlight)
+                        {
+                            pausedBySwayIds.Remove(id);
+                            lastResumeAttemptTime.Remove(id);
+                            resumeAttemptCounts.Remove(id);
+                            resumeEmittedIds.Remove(id);
+                        }
+                        continue;
+                    }
+
+                    DateTime lastTry;
+                    if (!isTransitionEdge && lastResumeAttemptTime.TryGetValue(id, out lastTry) && (now - lastTry).TotalMilliseconds < 400)
+                    {
+                        continue;
+                    }
+
+                    int attempts = 0;
+                    resumeAttemptCounts.TryGetValue(id, out attempts);
+                    if (attempts >= 6)
+                    {
+                        pausedBySwayIds.Remove(id);
+                        lastResumeAttemptTime.Remove(id);
+                        resumeAttemptCounts.Remove(id);
+                        resumeEmittedIds.Remove(id);
+                        continue;
+                    }
+
+                    lastResumeAttemptTime[id] = now;
+                    resumeAttemptCounts[id] = attempts + 1;
+
+                    bool ok = WaitWinRT(session.TryPlayAsync(), 1000);
+                    if (ok)
+                    {
+                        lastSmtcActionTime[id] = now;
+                        if (!resumeEmittedIds.Contains(id))
+                        {
+                            resumeEmittedIds.Add(id);
+                            affected.Add(FormatAppLabel(id));
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (affected.Count > 0)
+            {
+                EmitPlaybackControlEvent("resumed", reason, affected);
+            }
+        }
+
+        private static string FormatAppLabel(string aumid)
+        {
+            string s = aumid;
+            int bang = s.LastIndexOf('!');
+            if (bang >= 0 && bang + 1 < s.Length)
+            {
+                string afterBang = s.Substring(bang + 1);
+                if (!afterBang.Equals("App", StringComparison.OrdinalIgnoreCase))
+                {
+                    s = afterBang;
+                }
+            }
+            if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                s = s.Substring(0, s.Length - 4);
+            }
+            return s;
+        }
+
+        private static void EmitPlaybackControlEvent(string action, string reason, List<string> apps)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"event\":\"playback_control\",\"action\":").Append(EscapeJsonString(action));
+            sb.Append(",\"reason\":").Append(EscapeJsonString(reason));
+            sb.Append(",\"apps\":[");
+            for (int i = 0; i < apps.Count; i++)
+            {
+                sb.Append(EscapeJsonString(apps[i]));
+                if (i < apps.Count - 1) sb.Append(",");
+            }
+            sb.Append("]}");
+            Console.WriteLine(sb.ToString());
         }
 
         private static void SetProcessVolumeDirect(int pid, float level)

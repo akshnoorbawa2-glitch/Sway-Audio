@@ -2,8 +2,12 @@ import { app } from 'electron'
 import { join } from 'path'
 import * as fs from 'fs'
 
+export type PlaybackMode = 'duck' | 'sync_playback'
+
 export interface SwaySettings {
   enabled: boolean
+  playbackMode: PlaybackMode
+  duckWhileSynced: boolean
   duckFactor: number
   restoreDelayMs: number
   fadeDownMs: number
@@ -35,6 +39,8 @@ export interface SwaySettings {
 
 const DEFAULT_SETTINGS: SwaySettings = {
   enabled: true,
+  playbackMode: 'duck',
+  duckWhileSynced: true,
   duckFactor: 0.25,
   restoreDelayMs: 1500,
   fadeDownMs: 1000,
@@ -71,7 +77,11 @@ export function loadSettings(): SwaySettings {
     if (fs.existsSync(CONFIG_FILE)) {
       const data = fs.readFileSync(CONFIG_FILE, 'utf-8')
       const parsed = JSON.parse(data)
-      return { ...DEFAULT_SETTINGS, ...parsed }
+      const merged = { ...DEFAULT_SETTINGS, ...parsed }
+      if (merged.playbackMode !== 'duck' && merged.playbackMode !== 'sync_playback') {
+        merged.playbackMode = 'duck'
+      }
+      return merged
     }
   } catch (e) {
     console.error('Failed to load settings, using defaults:', e)

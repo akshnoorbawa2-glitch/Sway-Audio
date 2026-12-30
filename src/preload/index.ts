@@ -23,6 +23,13 @@ const api = {
       ipcRenderer.removeListener('audio:sessions', subscription)
     }
   },
+  onPlaybackControl: (callback) => {
+    const subscription = (_event, data) => callback(data)
+    ipcRenderer.on('audio:playback-control', subscription)
+    return () => {
+      ipcRenderer.removeListener('audio:playback-control', subscription)
+    }
+  },
   onConfigUpdated: (callback) => {
     const subscription = (_event, data) => callback(data)
     ipcRenderer.on('config-updated', subscription)
